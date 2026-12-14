@@ -12,6 +12,12 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [ main ]
   workflow_dispatch:
+  # Untrusted canary: once a day, run main exactly the way a PR runs (no HF token,
+  # throwaway cache overlays, copied workspace), so a break in the PR-only path
+  # shows up here before a PR author hits it. The runner differs from run to run,
+  # which over time covers per-host cache differences.
+  schedule:
+    - cron: '23 21 * * *'
   workflow_call:
     inputs:
       ref:
@@ -27,7 +33,8 @@ on:
 
 concurrency:
   # A PR keys on its number: under pull_request_target github.ref is the base branch.
-  group: pr-test-xeon-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || inputs.ref || github.ref }}
+  # The canary has its own group, so it and main pushes never cancel each other.
+  group: pr-test-xeon-${{ github.event_name == 'schedule' && 'untrusted-canary' || github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || inputs.ref || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 # Read-only for every job; the test job runs PR code.
@@ -66,9 +73,9 @@ jobs:
         run: |
           # Run all tests for workflow_call (when ref input is provided)
           # Note: github.event_name is inherited from caller, so we detect workflow_call by checking inputs.ref
-          if [[ "${{ inputs.run_all_tests }}" == "true" ]]; then
+          if [[ "${{ inputs.run_all_tests }}" == "true" || "${{ github.event_name }}" == "schedule" ]]; then
             echo "run_all_tests=true" >> $GITHUB_OUTPUT
-            echo "Run mode: ALL TESTS (run_all_tests=${{ inputs.run_all_tests }})"
+            echo "Run mode: ALL TESTS (run_all_tests=${{ inputs.run_all_tests }}, event=${{ github.event_name }})"
           else
             echo "run_all_tests=false" >> $GITHUB_OUTPUT
             echo "Run mode: FILTERED (triggered by ${{ github.event_name }})"
@@ -106,8 +113,9 @@ jobs:
     env:
       # PR code runs in this job: no HF token, cache overlays, no workspace bind mount
       # (scripts/ci/xeon/xeon_ci_start_container.sh).
-      # Any PR event, including a reusable call from a PR-triggered caller.
-      XEON_CI_UNTRUSTED: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && '1' || '0' }}
+      # Any PR event, including a reusable call from a PR-triggered caller, and the
+      # scheduled untrusted canary.
+      XEON_CI_UNTRUSTED: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request' || github.event_name == 'schedule') && '1' || '0' }}
 
     strategy:
       fail-fast: true
