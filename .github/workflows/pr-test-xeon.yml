@@ -283,9 +283,10 @@ jobs:
 
       # ===== Trusted prefetch of gated models (as CUDA's prefetch-hf-models) ===== #
       # The tests hold no token, so a gated model they need must already be in the
-      # host cache. HF_TOKEN reaches only this step, which runs the base branch's
-      # prefetch_hf_models.py (moved out of the workspace above) before any step runs
-      # PR code. The host cache is written by the CI containers as root, so this runs
+      # host cache. The token is the runner host's $HOME/huggingface_token.txt, as
+      # for the trusted Xeon runs (xeon_ci_start_container.sh). It reaches only this
+      # step, which runs the base branch's prefetch_hf_models.py (moved out of the
+      # workspace above) before any step runs PR code. The host cache is written by the CI containers as root, so this runs
       # as root too, in a digest-pinned python image (never the image built from the
       # PR), with only the trusted scripts and the cache mounted.
       - name: Prefetch gated Hugging Face models
@@ -294,13 +295,19 @@ jobs:
         timeout-minutes: 30
         env:
           REPO_IDS: ${{ needs.hf-repos.outputs.repo_ids }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
           PREFETCH_IMAGE: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
         run: |
           set -euo pipefail
+          HF_TOKEN=$(tr -d '[:space:]' < "$HOME/huggingface_token.txt" 2>/dev/null || true)
+          if [[ -z $HF_TOKEN ]]; then
+            echo "::warning::No token in \$HOME/huggingface_token.txt on this runner; skipping the prefetch."
+            exit 0
+          fi
+          echo "::add-mask::${HF_TOKEN}"
+          export HF_TOKEN
           # The host cache that xeon_ci_start_container.sh mounts (the lower layer
-          # of the PR containers' overlay). -e NAME passes the value from this
-          # step's environment, so the token is not on the command line. pip runs
+          # of the PR containers' overlay). -e NAME passes the value from the
+          # environment, so the token is not on the command line. pip runs
           # before the token is used, with --no-deps and the exact pins.
           docker run --rm --pull missing -e REPO_IDS -e HF_TOKEN \
             -e HF_HOME=/hf -e HF_HUB_CACHE=/hf/hub \
