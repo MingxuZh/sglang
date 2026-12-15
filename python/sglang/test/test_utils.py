@@ -2835,7 +2835,13 @@ def intel_amx_benchmark(extra_args=None, min_throughput=None):
             print(f"{decode_throughput=}")
             print(f"{decode_latency=}")
 
-            if is_in_ci() and min_throughput is not None:
+            # The thresholds are set for the Xeon nightly's hosts. The Xeon PR CI
+            # sets SGLANG_IS_IN_CI for CI_OFFLINE only and does not enforce them.
+            if (
+                is_in_ci()
+                and os.environ.get("SGLANG_XEON_NIGHTLY") == "true"
+                and min_throughput is not None
+            ):
                 self.assertGreater(decode_throughput, min_throughput)
 
         return wrapper

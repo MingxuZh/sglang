@@ -285,42 +285,32 @@ jobs:
       # The tests hold no token, so a gated model they need must already be in the
       # host cache. HF_TOKEN reaches only this step, which runs the base branch's
       # prefetch_hf_models.py (moved out of the workspace above) before any step runs
-      # PR code. The steps are the composite action's, inlined: a local action must
-      # live in the workspace, which holds the PR checkout.
-      - name: Set up Python for model prefetch
-        id: prefetch-python
+      # PR code. The host cache is written by the CI containers as root, so this runs
+      # as root too, in a digest-pinned python image (never the image built from the
+      # PR), with only the trusted scripts and the cache mounted.
+      - name: Prefetch gated Hugging Face models
         if: needs.hf-repos.outputs.repo_ids != ''
         continue-on-error: true
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          update-environment: false
-
-      - name: Prefetch gated Hugging Face models
-        if: needs.hf-repos.outputs.repo_ids != '' && steps.prefetch-python.outcome == 'success'
-        continue-on-error: true
         timeout-minutes: 30
-        working-directory: ${{ runner.temp }}
         env:
-          PREFETCH_PYTHON: ${{ steps.prefetch-python.outputs.python-path }}
           REPO_IDS: ${{ needs.hf-repos.outputs.repo_ids }}
-          HF_TOKEN_SECRET: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          PREFETCH_IMAGE: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
         run: |
           set -euo pipefail
-          export LD_LIBRARY_PATH="${PREFETCH_PYTHON%/bin/*}/lib"
-          rm -rf "$RUNNER_TEMP/hf-prefetch"
-          # No token while installing. -I and --isolated: no PR checkout on sys.path,
-          # no user site, PYTHON*, pip config, or PIP_* of the persistent runner.
-          "$PREFETCH_PYTHON" -I -m pip install --isolated --disable-pip-version-check --quiet \
-            --no-cache-dir --no-deps --only-binary=:all: --index-url https://pypi.org/simple \
-            --target "$RUNNER_TEMP/hf-prefetch" -r "$TRUSTED_CI_UTILS/prefetch_requirements.txt"
-          # -S: only the libraries installed above. Downloads into the host cache that
-          # xeon_ci_start_container.sh mounts ($HOME/.cache/huggingface; the lower
-          # layer of the PR containers' overlay), whatever HF_HOME the runner has.
-          HF_HOME="$HOME/.cache/huggingface" HF_HUB_CACHE="$HOME/.cache/huggingface/hub" \
-          HF_TOKEN="$HF_TOKEN_SECRET" PYTHONPATH="$RUNNER_TEMP/hf-prefetch" \
-            "$PREFETCH_PYTHON" -S "$TRUSTED_CI_UTILS/prefetch_hf_models.py"
-          rm -rf "$RUNNER_TEMP/hf-prefetch"
+          # The host cache that xeon_ci_start_container.sh mounts (the lower layer
+          # of the PR containers' overlay). -e NAME passes the value from this
+          # step's environment, so the token is not on the command line. pip runs
+          # before the token is used, with --no-deps and the exact pins.
+          docker run --rm --pull missing -e REPO_IDS -e HF_TOKEN \
+            -e HF_HOME=/hf -e HF_HUB_CACHE=/hf/hub \
+            -v "$HOME/.cache/huggingface:/hf" -v "$TRUSTED_CI_UTILS:/ci:ro" \
+            "$PREFETCH_IMAGE" sh -euc '
+              python -I -m pip install --isolated --disable-pip-version-check --quiet \
+                --root-user-action=ignore --no-cache-dir --no-deps --only-binary=:all: \
+                --index-url https://pypi.org/simple --target /tmp/deps \
+                -r /ci/prefetch_requirements.txt
+              PYTHONPATH=/tmp/deps python -S /ci/prefetch_hf_models.py'
 
       # ========= SPR: two socket-pinned containers, run in parallel ======== #
       - name: Run unit tests (SPR, two sockets in parallel)
