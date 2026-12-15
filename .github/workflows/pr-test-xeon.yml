@@ -102,8 +102,51 @@ jobs:
       approval-mode: commit
     secrets: inherit
 
-  build-test:
+  # ==================== HF prefetch list ==================== #
+  # The gated models the tests under test name, for build-test's trusted prefetch
+  # (scripts/ci/xeon/xeon_ci_hf_repos.py). The base branch's scanner reads the PR's
+  # test files as data, on a GitHub-hosted runner with no secrets.
+  hf-repos:
     needs: [check-changes, pr-gate]
+    if: needs.check-changes.outputs.main_package == 'true' && needs.pr-gate.outputs.opted-in != 'false'
+    runs-on: ubuntu-latest
+    # No list only means no prefetch: build-test still runs.
+    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      repo_ids: ${{ steps.scan.outputs.repo_ids }}
+    steps:
+      - name: Checkout the scanner (trusted)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/ci/
+            python/sglang/test/ci/ci_register.py
+
+      - name: Checkout the code under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || inputs.ref || github.sha }}
+          path: under-test
+          persist-credentials: false
+          sparse-checkout: |
+            test/registered
+            python/sglang/test
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
+
+      - name: List the gated models of the suites
+        id: scan
+        run: |
+          python3 -I scripts/ci/xeon/xeon_ci_hf_repos.py --repo-root under-test \
+            --suites extra-test-cpu-intel,extra-tp-test-cpu-intel >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  build-test:
+    needs: [check-changes, pr-gate, hf-repos]
     if: needs.check-changes.outputs.main_package == 'true' && needs.pr-gate.outputs.opted-in != 'false'
     runs-on: xeon-spr
     env:
@@ -144,7 +187,12 @@ jobs:
           # Under a PR event github.sha can be the PR merge commit; the base is trusted.
           ref: ${{ github.event.pull_request.base.sha || github.sha }}
           path: trusted-ci
-          sparse-checkout: scripts/ci/xeon
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/ci/xeon/
+            scripts/ci/utils/prefetch_hf_models.py
+            scripts/ci/utils/prefetch_policy.json
+            scripts/ci/utils/prefetch_requirements.txt
           persist-credentials: false
 
       - name: Move trusted CI scripts out of the workspace
@@ -152,6 +200,7 @@ jobs:
           TRUSTED_CI="${RUNNER_TEMP}/trusted-ci"
           rm -rf "${TRUSTED_CI}" && mv trusted-ci "${TRUSTED_CI}"
           echo "TRUSTED_CI=${TRUSTED_CI}/scripts/ci/xeon" >> "$GITHUB_ENV"
+          echo "TRUSTED_CI_UTILS=${TRUSTED_CI}/scripts/ci/utils" >> "$GITHUB_ENV"
           # Host-side logs also stay out of the PR checkout.
           rm -rf "${RUNNER_TEMP}/xeon-logs" && mkdir -p "${RUNNER_TEMP}/xeon-logs"
           echo "XEON_LOG_DIR=${RUNNER_TEMP}/xeon-logs" >> "$GITHUB_ENV"
@@ -232,6 +281,47 @@ jobs:
             exit 1
           fi
 
+      # ===== Trusted prefetch of gated models (as CUDA's prefetch-hf-models) ===== #
+      # The tests hold no token, so a gated model they need must already be in the
+      # host cache. HF_TOKEN reaches only this step, which runs the base branch's
+      # prefetch_hf_models.py (moved out of the workspace above) before any step runs
+      # PR code. The steps are the composite action's, inlined: a local action must
+      # live in the workspace, which holds the PR checkout.
+      - name: Set up Python for model prefetch
+        id: prefetch-python
+        if: needs.hf-repos.outputs.repo_ids != ''
+        continue-on-error: true
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          update-environment: false
+
+      - name: Prefetch gated Hugging Face models
+        if: needs.hf-repos.outputs.repo_ids != '' && steps.prefetch-python.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        working-directory: ${{ runner.temp }}
+        env:
+          PREFETCH_PYTHON: ${{ steps.prefetch-python.outputs.python-path }}
+          REPO_IDS: ${{ needs.hf-repos.outputs.repo_ids }}
+          HF_TOKEN_SECRET: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="${PREFETCH_PYTHON%/bin/*}/lib"
+          rm -rf "$RUNNER_TEMP/hf-prefetch"
+          # No token while installing. -I and --isolated: no PR checkout on sys.path,
+          # no user site, PYTHON*, pip config, or PIP_* of the persistent runner.
+          "$PREFETCH_PYTHON" -I -m pip install --isolated --disable-pip-version-check --quiet \
+            --no-cache-dir --no-deps --only-binary=:all: --index-url https://pypi.org/simple \
+            --target "$RUNNER_TEMP/hf-prefetch" -r "$TRUSTED_CI_UTILS/prefetch_requirements.txt"
+          # -S: only the libraries installed above. Downloads into the host cache that
+          # xeon_ci_start_container.sh mounts ($HOME/.cache/huggingface; the lower
+          # layer of the PR containers' overlay), whatever HF_HOME the runner has.
+          HF_HOME="$HOME/.cache/huggingface" HF_HUB_CACHE="$HOME/.cache/huggingface/hub" \
+          HF_TOKEN="$HF_TOKEN_SECRET" PYTHONPATH="$RUNNER_TEMP/hf-prefetch" \
+            "$PREFETCH_PYTHON" -S "$TRUSTED_CI_UTILS/prefetch_hf_models.py"
+          rm -rf "$RUNNER_TEMP/hf-prefetch"
+
       # ========= SPR: two socket-pinned containers, run in parallel ======== #
       - name: Run unit tests (SPR, two sockets in parallel)
         timeout-minutes: 120
@@ -252,7 +342,10 @@ jobs:
               --cpuset-cpus="$cpus" --cpuset-mems="$mems" --memory=240g \
               --shm-size=32g \
               -e SGLANG_CPU_OMP_THREADS_BIND="$cpus" || return 1
-            docker exec -w /sglang-checkout/ "$cname" bash -c \
+            # SGLANG_IS_IN_CI, as on CUDA and in the Xeon nightly: among others it turns on
+            # CI_OFFLINE, which loads a cached model with HF_HUB_OFFLINE=1 (no 401 on a
+            # gated repo without a token) while the tests stay online for the rest.
+            docker exec -e SGLANG_IS_IN_CI=true -w /sglang-checkout/ "$cname" bash -c \
               "source /opt/.venv/bin/activate && env -u SGLANG_USE_CPU_ENGINE python3 -c 'import torch; import sgl_kernel; from sglang.srt.platforms import current_platform; assert current_platform.is_cpu(), current_platform; assert torch.cpu._is_amx_tile_supported(); assert hasattr(torch.ops.sgl_kernel, \"convert_weight_packed\")' && \
                cd ./test && python3 run_suite.py --hw cpu --suite ${{ matrix.suite }} --auto-partition-id $pid --auto-partition-size ${{ matrix.part_size }} --timeout-from-est-time"
           }

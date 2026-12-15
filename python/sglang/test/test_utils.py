@@ -1515,33 +1515,9 @@ def run_bench_server_traffic_multi(
     return res_l
 
 
-def run_bench_model_batch(model, other_args, env=None):
-    """Launch a offline process with automatic device detection.
-
-    Args:
-        device: Device type ("auto", "cuda", "rocm" or "cpu").
-                If "auto", will detect available platforms automatically.
-    """
-    # Auto-detect device if needed
-
-    device = auto_config_device()
-    print(f"Auto-configed device: {device}", flush=True)
-    other_args += ["--device", str(device)]
-
-    command = [
-        "python3",
-        "-m",
-        "sglang.benchmark.model_batch",
-        "--batch-size",
-        "1",
-        "--input",
-        "128",
-        "--output",
-        "8",
-        *[str(x) for x in other_args],
-    ]
-    if model is not None:
-        command += ["--model-path", model]
+def _run_bench_model_batch_once(command, env):
+    """Run one sglang.benchmark.model_batch process; return
+    (prefill_latency, decode_throughput, decode_latency), None where unparsed."""
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
     )
@@ -1571,6 +1547,62 @@ def run_bench_model_batch(model, other_args, env=None):
             decode_throughput = float(match.group("throughput"))
     finally:
         kill_process_tree(process.pid)
+
+    return prefill_latency, decode_throughput, decode_latency
+
+
+def run_bench_model_batch(model, other_args, env=None):
+    """Launch a offline process with automatic device detection.
+
+    Args:
+        device: Device type ("auto", "cuda", "rocm" or "cpu").
+                If "auto", will detect available platforms automatically.
+    """
+    # Auto-detect device if needed
+
+    device = auto_config_device()
+    print(f"Auto-configed device: {device}", flush=True)
+    other_args += ["--device", str(device)]
+
+    command = [
+        "python3",
+        "-m",
+        "sglang.benchmark.model_batch",
+        "--batch-size",
+        "1",
+        "--input",
+        "128",
+        "--output",
+        "8",
+        *[str(x) for x in other_args],
+    ]
+    if model is not None:
+        command += ["--model-path", model]
+
+    # CI_OFFLINE, as popen_launch_server: load a cached model with
+    # HF_HUB_OFFLINE=1, so a test without a token never asks the Hub about
+    # a gated repo (401), and retry online if the offline run fails.
+    per_run_marker_path = None
+    if model is not None and is_in_ci():
+        env = {**os.environ, **(env or {})}
+        try:
+            per_run_marker_path = _try_enable_offline_mode_if_cache_complete(
+                model, env, other_args
+            )
+        except Exception as e:
+            print(f"CI cache validation failed (non-fatal): {e}")
+
+    prefill_latency, decode_throughput, decode_latency = _run_bench_model_batch_once(
+        command, env
+    )
+    if decode_latency is None and per_run_marker_path is not None:
+        print("CI_OFFLINE: Offline benchmark failed, retrying with online mode...")
+        if os.path.exists(per_run_marker_path):
+            os.remove(per_run_marker_path)
+        env = {k: v for k, v in env.items() if k != "HF_HUB_OFFLINE"}
+        prefill_latency, decode_throughput, decode_latency = (
+            _run_bench_model_batch_once(command, env)
+        )
 
     if prefill_latency is None or decode_throughput is None or decode_latency is None:
         raise RuntimeError(
