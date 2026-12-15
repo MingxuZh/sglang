@@ -53,7 +53,7 @@ if ! docker image inspect "$TAG" >/dev/null 2>&1; then
     || die "build failed; see $RUN/build.log"
 fi
 [[ $(docker run --rm --entrypoint git "$TAG" rev-parse HEAD) == "$SHA"* ]] || die "image is not $SHA"
-docker run --rm --entrypoint bash "$TAG" -c "source /opt/.venv/bin/activate && python3 -c 'import sglang.test.test_utils as t; assert hasattr(t, \"_run_bench_model_batch_once\")'" >/dev/null 2>&1 \
+docker run --rm --entrypoint bash "$TAG" -c "source /opt/.venv/bin/activate && python3 -c 'import sglang.test.test_utils as t; import inspect; assert hasattr(t, \"_run_bench_model_batch_once\"); assert \"SGLANG_XEON_NIGHTLY\" in inspect.getsource(t.intel_amx_benchmark)'" >/dev/null 2>&1 \
   || die "image lacks the test_utils.py change"
 log "image $TAG ok"
 
@@ -62,11 +62,12 @@ if [[ $PREFETCH == 1 ]]; then
   IDS=$(python3 -I "$SRC/scripts/ci/xeon/xeon_ci_hf_repos.py" --repo-root "$SRC" --suites "$SUITES" 2>>"$RUN/prefetch.log" | sed -n 's/^repo_ids=//p')
   log "gated models to prefetch: ${IDS:-<none>}"
   [[ -r $HOME/huggingface_token.txt ]] || die "--prefetch needs ~/huggingface_token.txt"
-  # A throwaway Python 3.12 container with the host cache mounted, as the runner user.
-  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e REPO_IDS="$IDS" \
+  # As the workflow step: root, digest-pinned python image, trusted scripts read-only.
+  docker run --rm --pull missing -e REPO_IDS="$IDS" \
     -e HF_HOME=/hf -e HF_HUB_CACHE=/hf/hub --env-file <(printf 'HF_TOKEN=%s\n' "$(tr -d '[:space:]' < "$HOME/huggingface_token.txt")") \
-    -v "$HOME/.cache/huggingface:/hf" -v "$SRC/scripts/ci/utils:/p:ro" python:3.12-slim \
-    sh -c 'pip install -q --no-deps --only-binary=:all: --target /tmp/x -r /p/prefetch_requirements.txt && PYTHONPATH=/tmp/x python -S /p/prefetch_hf_models.py' \
+    -v "$HOME/.cache/huggingface:/hf" -v "$SRC/scripts/ci/utils:/ci:ro" \
+    python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 \
+    sh -euc 'python -I -m pip install --isolated --disable-pip-version-check --quiet --root-user-action=ignore --no-cache-dir --no-deps --only-binary=:all: --index-url https://pypi.org/simple --target /tmp/deps -r /ci/prefetch_requirements.txt && PYTHONPATH=/tmp/deps python -S /ci/prefetch_hf_models.py' \
     >> "$RUN/prefetch.log" 2>&1 || log "prefetch exited non-zero (see prefetch.log); continuing as CI would"
   log "prefetch done: $(grep -c '' "$RUN/prefetch.log") log lines, $(grep -c '::warning::' "$RUN/prefetch.log") warnings"
 fi
